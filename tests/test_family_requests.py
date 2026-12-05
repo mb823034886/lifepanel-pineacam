@@ -113,3 +113,39 @@ class FamilyRequestTests(unittest.TestCase):
         duplicate = self.family.submit('parents', 'Saturday?')
         self.assertEqual(duplicate['request_id'], live['request_id'])
         self.assertEqual(len(self.posts), 2)
+
+    def test_reconnect_drops_pending_jobs_and_sends_only_new_question(self):
+        started, release = Event(), Event()
+        attempts = []
+
+        def interrupted_transport(method, path, payload=None, **kwargs):
+            if (method, path) == ('POST', '/jobs'):
+                attempts.append(payload['id'])
+                if len(attempts) == 1:
+                    started.set()
+                    if not release.wait(5):
+                        raise AssertionError('test did not release the interrupted request')
+                    raise OSError('connection lost before bridge accepted the request')
+            return self.bridge(method, path, payload, **kwargs)
+
+        with patch.object(self.family, 'request', side_effect=interrupted_transport):
+            try:
+                old = self.family.submit('mom', 'Saturday?')
+                self.assertTrue(started.wait(3))
+                queued = self.family.submit('dad', 'Saturday?')
+                self.online = False
+                self.family.refresh()
+                self.online = True
+                self.family.refresh()
+                new = self.family.submit('mom', 'Saturday?')
+            finally:
+                release.set()
+            result = self.family.submit('mom', 'Saturday?', wait=4)
+            self.assertEqual(result['job_id'], new['job_id'])
+            self.assertEqual(result['state'], 'done')
+            self.assertNotEqual(new['job_id'], old['job_id'])
+            self.assertEqual(attempts, [old['job_id'], new['job_id']])
+            self.assertEqual([job['id'] for job in self.posts], [new['job_id']])
+            for previous in (old, queued):
+                member = next(iter(self.family.latest(request_id=previous['request_id'])['members'].values()))
+                self.assertEqual(member['state'], 'failed')
