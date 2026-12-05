@@ -130,7 +130,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
                 wait=0 if self.server.desktop is not None else 4.5
                 result=self.server.family.submit(payload.get('role'),payload.get('question'),wait=wait)
             elif action=='family-reply':
-                result=self.server.family.latest(payload.get('role','parents'))
+                result=self.server.family.latest(payload.get('role'), payload.get('request_id'))
             elif action=='family-chat':
                 result=self.server.family.chat()
             elif action=='personal-agent':
@@ -225,11 +225,13 @@ def tool_config(host, secret, desktop=False, personal=False):
     ]
     roles={'type':'string','enum':['mom','dad','parents'],'description':'妈妈用 mom，爸爸用 dad，爸妈或父母用 parents。'}
     result += [
-        tool('ask_family_agent','family','询问爸爸、妈妈或父母的活动、近况、位置、计划或是否有空时调用。直接问“我妈在做什么”“爸妈今天忙啥”也要查。直接转述返回的 reply，pending 表示仍在等待。',{
+        tool('ask_family_agent','family','询问爸爸、妈妈或父母的活动、近况、位置、计划或是否有空时调用。直接问“我妈在做什么”“爸妈今天忙啥”也要查。按成员转述 reply，source 为 demo 时说明是本机示例，pending 表示仍在等待。',{
             'role':roles,
             'question':{'type':'string','maxLength':200,'description':'以“你”问每位家人，保留时间和主题，不附加个人资料。'},
         },['role','question']),
-        tool('get_family_reply','family-reply','在用户问家人有没有回信、或者切换模式后追问之前的家庭答复时，读取最近一次代问的结果，不重复发新的请求。',{'role':roles},[]),
+        tool('get_family_reply','family-reply','在用户问家人有没有回信、或者切换模式后追问之前的家庭答复时，有 request_id 时按编号查询。只指定 parents 时读取最近一次同时问爸妈的提问，省略参数时读取最近一次提问。', {
+            'role':roles, 'request_id':{'type':'string','description':'ask_family_agent 返回的提问编号。'},
+        },[]),
         tool('get_family_chat','family-chat','在用户问家庭群里刚才聊了什么、提到哪些安排时读取最近群消息。新问家人的近况用 ask_family_agent。',{},[]),
     ]
     if personal:

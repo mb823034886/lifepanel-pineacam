@@ -1,6 +1,7 @@
 """Desktop voice and family tasks. The panel keeps ownership of the display."""
 
 from contextlib import suppress
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -106,12 +107,31 @@ def demo_family_reply(role, question, language='zh'):
     return translate('我这边还没有这件事的记录。',language)
 
 
+@dataclass
+class FamilyQuestion:
+    id: str
+    role: str
+    text: str
+    language: str
+    connection: int
+    created: float
+    members: dict = field(default_factory=dict)
+
+    def reusable(self, role, text, language, connection, now):
+        same_question = (self.role, self.text, self.language, self.connection) == (role, text, language, connection)
+        return same_question and (now - self.created < 90 or
+                                  any(job['state'] == 'pending' for job in self.members.values()))
+
+
 class FamilyLink:
     def __init__(self):
         self.incoming = Queue(maxsize=6)
         self.lock = Lock()
         self.changed = Condition(self.lock)
         self.jobs = {}
+        self.questions = {}
+        self.connection = 0
+        self.route = None
         self.paired = []
         self.demo = False
         self.backend = ''
@@ -123,9 +143,8 @@ class FamilyLink:
         self.thread = Thread(target=self.run,daemon=True)
         self.thread.start()
 
-    def request(self, method, path, payload=None, timeout=2):
+    def request(self, method, path, payload=None, timeout=2, *, settings):
         data = json.dumps(payload,ensure_ascii=False).encode() if payload is not None else None
-        settings = self.settings
         request = Request(settings['url']+path,data=data,method=method,headers={
             'Authorization':'Bearer '+settings['token'],'Content-Type':'application/json',
         })
@@ -147,27 +166,44 @@ class FamilyLink:
                 raise ValueError('invalid family bridge')
             if url.scheme=='http' and url.hostname not in ('127.0.0.1','localhost','::1'):
                 raise ValueError('cleartext family bridge must use a loopback tunnel')
-            self.settings={'url':raw['url'].rstrip('/'),'token':raw['token']}
-            health=self.request('GET','/health',timeout=3.5)
+            settings={'url':raw['url'].rstrip('/'),'token':raw['token']}
+            health=self.request('GET','/health',timeout=3.5,settings=settings)
             agents=health.get('agents',[])
-            with self.lock:
-                self.demo=False
-                self.paired=[agent for agent in FAMILY_NAMES if agent in agents]
-                self.backend='openclaw' if health.get('backend')=='openclaw' else ''
-                self.personal=self.backend=='openclaw' and health.get('personal') is True
-                self.share_recent=self.personal and raw.get('share_recent') is True
-                self.sample_family=self.backend=='openclaw' and raw.get('sample_family') is True
+            backend = 'openclaw' if health.get('backend') == 'openclaw' else 'bridge'
+            paired = [agent for agent in FAMILY_NAMES if agent in agents]
+            personal = backend == 'openclaw' and health.get('personal') is True
+            self.set_connection(backend, paired, settings, personal,
+                                personal and raw.get('share_recent') is True,
+                                backend == 'openclaw' and raw.get('sample_family') is True)
         except (OSError,ValueError,KeyError,TypeError):
             self.use_sample_roles(fallback)
 
     def use_sample_roles(self, enabled):
-        with self.lock:
-            self.demo=enabled
-            self.paired=list(FAMILY_NAMES) if enabled else []
-            self.backend='demo' if enabled else ''
-            self.personal=False
-            self.share_recent=False
-            self.sample_family=False
+        self.set_connection('demo' if enabled else '', list(FAMILY_NAMES) if enabled else [])
+
+    def set_connection(self, backend, paired, settings=None, personal=False, share_recent=False, sample_family=False):
+        with self.changed:
+            route = (backend, tuple(paired))
+            if route != self.route or settings != self.settings:
+                # Enqueue and route changes share this lock. All queued IDs still belong to the old route.
+                while True:
+                    try:
+                        self.incoming.get_nowait()
+                    except Empty:
+                        break
+                for job in self.jobs.values():
+                    if job['state'] == 'pending':
+                        job.update(state='failed', reply='连接已更改，这次任务已停止。')
+                self.changed.notify_all()
+                self.settings = settings
+                self.connection += 1
+                self.route = route
+            self.backend = backend
+            self.demo = backend == 'demo'
+            self.paired = paired
+            self.personal = personal
+            self.share_recent = share_recent
+            self.sample_family = sample_family
 
     def submit(self, role, question, wait=0):
         if not isinstance(question,str) or not question.strip() or len(question)>200:
@@ -177,14 +213,26 @@ class FamilyLink:
         question=' '.join(question.split())
         roles=list(FAMILY_NAMES) if role=='parents' else [role]
         with self.changed:
-            accepted={}
+            now = monotonic()
+            language = load_preferences()['voice']
+            group = next((item for item in reversed(self.questions.values())
+                          if item.reusable(role, question, language, self.connection, now)), None)
+            if group is None:
+                group = FamilyQuestion(uuid4().hex, role, question, language, self.connection, now)
+            accepted = group.members
             unavailable={}
             for member in roles:
-                job,error=self.enqueue(member,question)
+                if member in accepted:
+                    continue
+                job,error=self.enqueue(member,question,group=group)
                 if job is not None:
                     accepted[member]=job
                 else:
                     unavailable[FAMILY_NAMES[member]]=error
+            if accepted:
+                # A repeated submission also becomes the latest question for follow-ups.
+                self.questions.pop(group.id, None)
+                self.questions[group.id] = group
             if wait and accepted:
                 self.changed.wait_for(lambda:all(job['state']!='pending' for job in accepted.values()),timeout=wait)
             results={member:self.tool_result(job) for member,job in accepted.items()}
@@ -192,23 +240,29 @@ class FamilyLink:
             return results[role] if role in results else {'ok':False,'error':unavailable[FAMILY_NAMES[role]]}
         states={result['state'] for result in results.values()}
         state=next((value for value in ('pending','done','failed') if value in states),'unavailable')
-        return {'ok':bool(results),'state':state,'members':results,'unavailable':unavailable}
+        return {'ok':bool(results),'state':state,'members':results,'unavailable':unavailable,
+                'request_id':group.id if results else None}
 
-    def enqueue(self, role, question, context=''):
+    def enqueue(self, role, question, context='', group=None):
         if role=='owner' and not self.personal:
             return None,'OpenClaw 个人助手暂不可用。'
         if role!='owner' and role not in self.paired:
             return None,FAMILY_NAMES[role]+'的 Agent 还没有连接。'
         now=monotonic()
-        language=load_preferences()['voice']
-        for job in self.jobs.values():
-            if (job['role'],job['question'],job.get('context',''),job['language'])==(role,question,context,language) and (job['state']=='pending' or now-job['time']<90):
-                return job,None
+        language = group.language if group else load_preferences()['voice']
+        if group is None:
+            for job in self.jobs.values():
+                if (job['connection'] == self.connection and
+                    (job['role'], job['question'], job.get('context', ''), job['language']) ==
+                    (role, question, context, language) and (job['state'] == 'pending' or now-job['time'] < 90)):
+                    return job, None
         if sum(job['state']=='pending' for job in self.jobs.values())>=6:
             return None,'还有家庭任务在等待，请稍后再试。'
         key=uuid4().hex
         job={'id':key,'role':role,'question':question,'state':'pending','time':now,'demo':self.demo,
-             'announced':False,'language':language}
+             'announced':False,'language':language,'connection':self.connection}
+        if group is not None:
+            job.update(request_id=group.id, source=self.backend)
         if context:
             job['context']=context
         self.jobs[key]=job
@@ -229,22 +283,29 @@ class FamilyLink:
 
     def tool_result(self, job):
         result={'ok':True,'job_id':job['id'],'state':job['state'],'question':job['question']}
+        if 'request_id' in job:
+            result.update(request_id=job['request_id'], source=job['source'])
         if job['state']!='pending':
             result['reply']=self.spoken_reply(job)
             job['announced']=True
         return result
 
-    def latest(self, role):
-        if not isinstance(role,str) or role not in (*FAMILY_NAMES,'parents'):
+    def latest(self, role=None, request_id=None):
+        if role is not None and role not in (*FAMILY_NAMES, 'parents'):
             return {'ok':False,'error':'请选择妈妈、爸爸或父母两位。'}
-        roles=list(FAMILY_NAMES) if role=='parents' else [role]
         with self.lock:
-            members={}
-            for member in roles:
-                job=next((job for job in reversed(self.jobs.values()) if job['role']==member),None)
-                if job is not None:
-                    members[member]=self.tool_result(job)
-        return {'ok':True,'members':members}
+            if request_id is not None:
+                group = self.questions.get(request_id) if isinstance(request_id, str) else None
+                if group is None:
+                    return {'ok':False,'error':'找不到这次家庭代问。'}
+            else:
+                group = next((item for item in reversed(self.questions.values())
+                              if role is None or role == item.role or role in item.members), None)
+            if group is None:
+                return {'ok':True,'members':{}}
+            members = {member:self.tool_result(job) for member, job in group.members.items()
+                       if role in (None, 'parents', member)}
+            return {'ok':True,'request_id':group.id,'members':members}
 
     def ask_personal(self, question, recent, wait):
         if not isinstance(question,str) or not question.strip() or len(question)>200:
@@ -287,7 +348,7 @@ class FamilyLink:
     def snapshot(self):
         with self.lock:
             jobs=[job for job in self.jobs.values() if job['role'] in FAMILY_NAMES][-6:]
-            return ([{k:v for k,v in job.items() if k not in ('time','announced')} for job in jobs],
+            return ([{k:v for k,v in job.items() if k not in ('time','announced','connection')} for job in jobs],
                     list(self.paired),self.demo or self.sample_family)
 
     def run(self):
@@ -306,6 +367,10 @@ class FamilyLink:
             for key,accepted in list(pending.items()):
                 with self.lock:
                     job=self.jobs[key].copy()
+                    if job['state'] != 'pending':
+                        pending.pop(key)
+                        continue
+                    settings = self.settings
                 try:
                     elapsed=monotonic()-job['time']
                     if job['demo']:
@@ -315,12 +380,12 @@ class FamilyLink:
                     elif elapsed>180:
                         response={'state':'failed','error':'暂时没收到'+FAMILY_NAMES.get(job['role'],'个人助手')+'的回复。'}
                     elif accepted:
-                        response=self.request('GET','/jobs/'+key)
+                        response=self.request('GET','/jobs/'+key,settings=settings)
                     else:
                         payload={field:job[field] for field in ('id','role','question')}
                         if job.get('context'):
                             payload['context']=job['context']
-                        response=self.request('POST','/jobs',payload)
+                        response=self.request('POST','/jobs',payload,settings=settings)
                         pending[key]=True
                 except HTTPError as error:
                     if error.code not in (400,403,404):
@@ -335,12 +400,15 @@ class FamilyLink:
                 if not isinstance(text,str) or not text.strip():
                     text='家庭 Agent 暂时没有可播报的回复。'
                 with self.changed:
-                    self.jobs[key].update(state=response['state'],reply=text.strip()[:300])
-                    self.changed.notify_all()
+                    if self.jobs[key]['state'] == 'pending':
+                        self.jobs[key].update(state=response['state'],reply=text.strip()[:300])
+                        self.changed.notify_all()
                 pending.pop(key)
             with self.lock:
                 cutoff=monotonic()-3600
                 self.jobs={key:job for key,job in self.jobs.items() if job['time']>cutoff or key in pending}
+                self.questions = {key:group for key, group in self.questions.items()
+                                  if any(job['id'] in self.jobs for job in group.members.values())}
 
 
 class DesktopAssistant:

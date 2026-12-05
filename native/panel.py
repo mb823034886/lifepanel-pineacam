@@ -701,6 +701,10 @@ class Panel:
                 role = self.t(FAMILY_NAMES.get(job.get('role'),'家人'))
                 peer = f"{role}’s Agent" if self.interface_language == 'en' else role+'的 Agent'
                 caption=self.t('我的小龙虾')+' → '+peer
+                if job.get('demo'):
+                    caption += ' · ' + ('Demo' if self.interface_language == 'en' else '本机示例')
+                elif job.get('source') == 'openclaw':
+                    caption += ' · OpenClaw'
                 self.text(33,y+9,caption,16,BLUE)
                 self.block(33,y+35,job.get('question',''),555,18,1)
                 status=job.get('reply','')
