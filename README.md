@@ -52,6 +52,8 @@ ssh root@BOARD_IP 'app_store_cli install /tmp/lifepanel_cam_v0.9.17.zip'
 
 ## 实现
 
+[中文开发指南](DEVELOPMENT.zh-CN.md) 按演示顺序列出桌面对话、实时探索、跨模式记忆和家庭代问的源码入口。
+
 设备端界面、摄像头、唤醒与语音会话在 `native/`。MiniCPM-O5 负责实时交流和按需视觉识别。设备用本地工具读取个人档案与 SQLite 记录，并在会话中注入相关近况。最近要点有一小时滚动有效期，重启设备会清空该窗口。长期饮食和活动只在用户明确要求归档时写入。
 
 `family_bridge.py` 可把设备的家庭问答交给事先配对的 OpenClaw Agent。桥接配置字段为 `gateway`、`gateway_token`、`bridge_token`、`owner_agent` 与 `agents`，角色键为 `mom` 和 `dad`。主机运行 `python family_bridge.py --config <本机配置文件>`。设备的 `$HOME/.local/state/lifepanel-cam/family-gateway.json` 使用 `url` 和 `token` 两个字段。桥接服务默认监听主机回环地址，可通过 SSH 反向隧道或设备可访问的 HTTPS 地址使用。只配置家人授权使用的 Agent。问答只转达相应的问题。
